@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark light" />
+    <meta name="theme-color" content="#0d0e11" />
+    <meta
+      name="description"
+      content="VisualHub - algorithms, SQL and system design explained step by step, with animated diagrams you can trace."
+    />
+    <title>VisualHub</title>
+    <script>
+      // Settle theme + accent before paint. Dark is the default.
+      (function () {
+        var theme = null;
+        var accent = null;
+        try {
+          theme = localStorage.getItem("visualhub:theme");
+          accent = localStorage.getItem("visualhub:accent");
+        } catch (error) {}
+        var params = new URLSearchParams(location.search);
+        var forced = params.get("theme");
+        if (forced === "dark" || forced === "light") theme = forced;
+        if (theme !== "dark" && theme !== "light") theme = "dark";
+        document.documentElement.dataset.theme = theme;
+        document.documentElement.dataset.accent = accent || "amber";
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="app"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

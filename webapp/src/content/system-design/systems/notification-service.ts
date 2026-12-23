@@ -1,0 +1,282 @@
+import type { SystemDesignInput } from "../../../lib/sd-types";
+
+export const notificationService: SystemDesignInput = {
+  slug: "notification-service",
+  name: "Notification service",
+  tagline: "Push, SMS and email fan-out with per-user preferences",
+  description:
+    "One API accepts notification requests from every product service. Fan-out workers apply each user's channel preferences, then hand push, email/SMS and in-app messages to separate queues and workers so a slow or throttled provider never blocks the others. Idempotency keys make retries safe, and a durable receipt log tracks every attempt.",
+  category: "infrastructure",
+  difficulty: 2,
+  concepts: ["fan-out", "event-driven", "idempotency", "rate-limiting", "back-pressure"],
+
+  requirements: {
+    functional: [
+      "Accept notification requests from internal services with a template and per-user data",
+      "Respect channel opt-ins, quiet hours, locale and unsubscribes",
+      "Deliver through push, email/SMS and an in-app inbox",
+      "Retry transient failures and drop permanently invalid device tokens",
+      "Track per-channel status: queued, sent, delivered, opened, failed",
+      "Support scheduled sends and digest windows",
+    ],
+    nonFunctional: [
+      "Hundreds of millions of notifications per day, bursty around campaigns",
+      "At-least-once delivery with idempotency, so a retry never double-sends",
+      "A throttled or failing provider must not stall the other channels",
+      "No PII in logs; preferences and unsubscribes are consistent",
+      "Transactional notifications overtake bulk ones under load",
+    ],
+  },
+
+  apis: [
+    {
+      method: "POST",
+      path: "/v1/notifications",
+      purpose: "{ userId, template, channels?, data, priority?, idempotencyKey } → { id, status }",
+    },
+    { method: "POST", path: "/v1/devices", purpose: "Register or refresh a push token for a user's device" },
+    { method: "GET", path: "/v1/notifications/{id}", purpose: "Per-channel status: queued, sent, delivered, failed" },
+    {
+      method: "PUT",
+      path: "/v1/users/{id}/preferences",
+      purpose: "Channel opt-ins, quiet hours, locale and unsubscribes",
+    },
+    { method: "GET", path: "/v1/inbox", purpose: "The user's in-app notifications, unread first" },
+    { method: "WS", path: "/v1/inbox/stream", purpose: "Live inbox updates over a WebSocket" },
+  ],
+
+  estimates: [
+    { label: "Notifications per day", value: "≈ 400 M", derivation: "200 M active users × 2 per day across all channels" },
+    { label: "Average rate", value: "≈ 4.6 k/s", derivation: "400 M ÷ 86,400 s" },
+    { label: "Peak rate", value: "≈ 23 k/s", derivation: "5× average during campaigns and evening peaks" },
+    { label: "Channel deliveries", value: "≈ 600 M/day", derivation: "1.5 deliveries per request after preference filtering" },
+    { label: "Queue backlog (7 days)", value: "≈ 4 TB", derivation: "400 M/day × ~1 KB × 7 days of retention" },
+    { label: "Delivery state (90 days)", value: "≈ 11 TB", derivation: "600 M attempts × ~200 bytes × 90-day TTL" },
+  ],
+
+  dataModel: [
+    {
+      entity: "Notification request",
+      store: "Wide-column DB",
+      key: "notificationId",
+      fields: ["userId", "templateId", "channels", "priority", "status", "idempotencyKey", "createdAt"],
+      why: "Durable source of truth for status; written once and updated sparsely",
+    },
+    {
+      entity: "Delivery attempt",
+      store: "Wide-column DB (TTL)",
+      key: "notificationId + channel + attempt",
+      fields: ["provider", "providerMessageId", "status", "errorCode", "sentAt", "deliveredAt"],
+      why: "High write volume, queried by id, expires after 90 days",
+    },
+    {
+      entity: "User preferences",
+      store: "Relational DB",
+      key: "userId",
+      fields: ["channelOptIns", "quietHours", "locale", "timezone", "unsubscribes"],
+      why: "Small, consistent rows read on every fan-out and cached at the edge",
+    },
+    {
+      entity: "Device token",
+      store: "Key-value DB",
+      key: "userId + deviceId",
+      fields: ["pushToken", "platform", "appVersion", "lastSeen"],
+      why: "Looked up by user at send time; receipts delete expired tokens",
+    },
+    {
+      entity: "Template",
+      store: "Object storage",
+      key: "templateId + locale + version",
+      fields: ["subject", "body", "channelVariants"],
+      why: "Versioned copy edited without a deploy; cached by workers",
+    },
+    {
+      entity: "Inbox item",
+      store: "Wide-column DB",
+      key: "userId + createdAt",
+      fields: ["notificationId", "title", "body", "readAt"],
+      why: "Per-user feed with cheap range reads and a TTL",
+    },
+    {
+      entity: "Dedupe key",
+      store: "In-memory cache",
+      key: "idempotencyKey",
+      fields: ["notificationId", "TTL"],
+      why: "A retry inside the window returns the same id instead of sending twice",
+    },
+  ],
+
+  nodes: [
+    {
+      id: "producers",
+      kind: "service",
+      label: "Product services",
+      role: "Order, chat and marketing services emit notification requests",
+    },
+    {
+      id: "api",
+      kind: "api-gateway",
+      label: "Notification API",
+      role: "Authenticates callers, validates payloads and assigns a notification id",
+    },
+    { id: "prefs", kind: "service", label: "Preference service", role: "Channel opt-ins, quiet hours, locale and unsubscribes" },
+    { id: "templates", kind: "object-storage", label: "Template store", role: "Versioned copy per channel and locale" },
+    { id: "dedupe", kind: "cache", label: "Dedupe store", role: "Idempotency keys with a TTL so retries collapse" },
+    { id: "accepted", kind: "event-stream", label: "Accepted notifications", role: "Durable log partitioned by user id" },
+    {
+      id: "fanout",
+      kind: "stream-processor",
+      label: "Fan-out workers",
+      role: "Expand one request into per-channel deliveries after preference filtering",
+    },
+    { id: "push-q", kind: "message-queue", label: "Push queue", role: "Priority lanes: transactional ahead of bulk" },
+    { id: "email-q", kind: "message-queue", label: "Email & SMS queue", role: "Bulk and transactional email/SMS" },
+    {
+      id: "push-worker",
+      kind: "service",
+      label: "Push worker",
+      role: "Batches compatible messages, enforces per-user limits and retries",
+    },
+    { id: "email-worker", kind: "service", label: "Email / SMS worker", role: "Renders templates and manages provider connections" },
+    {
+      id: "push-provider",
+      kind: "notifications",
+      label: "Push providers",
+      role: "APNs and FCM delivery to devices",
+      overrides: {
+        aws: "Amazon SNS / Pinpoint (push)",
+        gcp: "Firebase Cloud Messaging",
+        azure: "Azure Notification Hubs",
+        oss: "Direct APNs / FCM",
+      },
+    },
+    {
+      id: "email-provider",
+      kind: "notifications",
+      label: "Email & SMS providers",
+      role: "Transactional email and carrier SMS",
+      overrides: {
+        aws: "Amazon SES / SNS SMS",
+        gcp: "SendGrid / Twilio",
+        azure: "Azure Communication Services",
+        oss: "Postfix / SMTP + SMSC",
+      },
+    },
+    { id: "receipts", kind: "event-stream", label: "Delivery receipts", role: "Worker results and provider callbacks" },
+    { id: "delivery-db", kind: "wide-column-db", label: "Delivery state", role: "Per-attempt status with a 90-day TTL" },
+    { id: "retry", kind: "workflow", label: "Retry scheduler", role: "Exponential backoff, digests and scheduled sends" },
+    { id: "inbox", kind: "wide-column-db", label: "In-app inbox", role: "Per-user feed and read state" },
+    { id: "realtime", kind: "realtime-gateway", label: "Realtime gateway", role: "Pushes inbox updates over WebSocket" },
+    { id: "client", kind: "mobile-client", label: "Mobile / web client", role: "Receives push and shows the inbox" },
+    { id: "analytics", kind: "data-warehouse", label: "Delivery analytics", role: "Sent, delivered, opened and failed rates" },
+  ],
+
+  edges: [
+    { id: "producers-api", from: "producers", to: "api", label: "POST /notifications" },
+    { id: "api-prefs", from: "api", to: "prefs", label: "Check prefs", protocol: "grpc" },
+    { id: "api-templates", from: "api", to: "templates", label: "Render" },
+    { id: "api-dedupe", from: "api", to: "dedupe", label: "Idempotency key" },
+    { id: "api-accepted", from: "api", to: "accepted", label: "Accept", protocol: "stream" },
+    { id: "accepted-fanout", from: "accepted", to: "fanout", protocol: "stream" },
+    { id: "fanout-pushq", from: "fanout", to: "push-q", label: "Push", protocol: "async" },
+    { id: "fanout-emailq", from: "fanout", to: "email-q", label: "Email / SMS", protocol: "async" },
+    { id: "fanout-inbox", from: "fanout", to: "inbox", label: "Write inbox" },
+    { id: "pushq-pushworker", from: "push-q", to: "push-worker", protocol: "async" },
+    { id: "emailq-emailworker", from: "email-q", to: "email-worker", protocol: "async" },
+    { id: "pushworker-pushprovider", from: "push-worker", to: "push-provider", label: "Send" },
+    { id: "emailworker-emailprovider", from: "email-worker", to: "email-provider", label: "Send" },
+    { id: "pushprovider-receipts", from: "push-provider", to: "receipts", label: "APNs / FCM responses", protocol: "async" },
+    { id: "emailprovider-receipts", from: "email-provider", to: "receipts", label: "Bounces", protocol: "async" },
+    { id: "receipts-deliverydb", from: "receipts", to: "delivery-db", protocol: "stream" },
+    { id: "receipts-retry", from: "receipts", to: "retry", label: "Failures", protocol: "stream" },
+    { id: "retry-pushq", from: "retry", to: "push-q", label: "Backoff", protocol: "async" },
+    { id: "retry-emailq", from: "retry", to: "email-q", label: "Backoff", protocol: "async" },
+    { id: "receipts-analytics", from: "receipts", to: "analytics", protocol: "stream" },
+    { id: "inbox-realtime", from: "inbox", to: "realtime", label: "New item", protocol: "ws" },
+    { id: "realtime-client", from: "realtime", to: "client", label: "Inbox update", protocol: "ws" },
+  ],
+
+  flows: [
+    {
+      id: "transactional-push",
+      name: "Send a transactional push",
+      steps: [
+        { edge: "producers-api", text: "An order service calls the API with a user, template and data.", api: "POST /v1/notifications" },
+        { edge: "api-prefs", text: "Preferences decide which channels are allowed right now, quiet hours included." },
+        { edge: "api-dedupe", text: "The idempotency key is claimed; a retry of the same request stops here and gets the same id." },
+        { edge: "api-accepted", text: "The accepted request is appended to the durable log, partitioned by user id." },
+        { edge: "accepted-fanout", text: "Fan-out workers expand one request into per-channel deliveries." },
+        { edge: "fanout-pushq", text: "Push is high priority, so it lands in the transactional lane." },
+        { edge: "pushq-pushworker", text: "A worker batches compatible messages and enforces per-user rate limits." },
+        { edge: "pushworker-pushprovider", text: "APNs/FCM accepts the payload for the user's device tokens." },
+        { edge: "pushprovider-receipts", text: "Accepted, dropped and expired-token responses become receipt events." },
+        { edge: "receipts-deliverydb", text: "Each attempt is recorded for the status page and debugging." },
+      ],
+    },
+    {
+      id: "retry",
+      name: "Retry a failed delivery",
+      steps: [
+        { edge: "receipts-retry", text: "A throttled or transient failure goes to the retry scheduler." },
+        { edge: "retry-emailq", text: "It is re-queued with exponential backoff and jitter, so a provider outage doesn't stampede." },
+        { edge: "emailq-emailworker", text: "A worker picks it up again…" },
+        { edge: "emailworker-emailprovider", text: "…and re-sends through the email/SMS provider." },
+        { edge: "emailprovider-receipts", text: "The new receipt replaces the old status." },
+        { edge: "receipts-deliverydb", text: "Attempt history is kept; the dedupe key guarantees the user sees at most one message." },
+      ],
+    },
+    {
+      id: "inbox",
+      name: "Open the inbox",
+      steps: [
+        { edge: "fanout-inbox", text: "The same fan-out writes an inbox row for in-app notifications." },
+        { edge: "inbox-realtime", text: "The gateway watches for new rows…" },
+        { edge: "realtime-client", text: "…and pushes the update over the user's WebSocket, while the inbox remains readable after a reconnect." },
+      ],
+    },
+  ],
+
+  bottlenecks: [
+    {
+      problem: "A marketing campaign floods the queues",
+      fix: "Per-channel buffers, priority lanes and token buckets keep transactional notifications ahead of bulk ones.",
+      nodes: ["push-q", "email-q", "fanout"],
+    },
+    {
+      problem: "Push/SMS providers throttle or go down",
+      fix: "Backoff with jitter, a circuit breaker per provider, and fallback to another channel when preferences allow it.",
+      nodes: ["push-provider", "email-provider", "retry"],
+    },
+    {
+      problem: "Retries duplicate what the user already saw",
+      fix: "One idempotency key per request, a provider collapse id and dedupe at fan-out.",
+      nodes: ["dedupe", "push-worker"],
+    },
+    {
+      problem: "Quiet hours and unsubscribes ignored under load",
+      fix: "Evaluate preferences at fan-out and re-check opt-outs at send time from a short-TTL cache.",
+      nodes: ["prefs", "fanout"],
+    },
+    {
+      problem: "Expired device tokens waste provider quota",
+      fix: "Receipts mark tokens invalid and the device registry deletes them immediately.",
+      nodes: ["push-provider", "client"],
+    },
+  ],
+
+  scaling: [
+    "Partition the accepted log by user id for per-user ordering and dedupe.",
+    "Scale each channel's workers independently, autoscaling on queue age rather than depth alone.",
+    "Shard delivery state by notification id with a TTL; ship aggregates to the warehouse.",
+    "Cache preferences and templates with a short TTL, and re-check unsubscribes at send time.",
+    "Run ingress and provider connections in each region; pin a user's inbox to one region.",
+  ],
+
+  extensions: [
+    "Digest windows and ML send-time optimisation.",
+    "A user-facing notification centre with categories and mute controls.",
+    "Inbound replies and webhook subscriptions for partners.",
+    "A/B-tested templates and per-tenant quotas.",
+    "Compliance exports and configurable retention.",
+  ],
+};

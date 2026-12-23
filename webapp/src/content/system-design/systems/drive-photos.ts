@@ -1,0 +1,236 @@
+import type { SystemDesignInput } from "../../../lib/sd-types";
+
+export const drivePhotos: SystemDesignInput = {
+  slug: "drive-photos",
+  name: "Drive & Photos",
+  tagline: "File and photo storage with sync, previews and sharing",
+  description:
+    "Metadata lives in a sharded store while file bytes go straight from the client into durable object storage through short-lived signed URLs. Uploads are resumable and content-addressed so identical files are stored once. A per-user change feed keeps every device in sync, while asynchronous workers generate thumbnails, read EXIF and feed the search and photo-ML indexes.",
+  category: "infrastructure",
+  difficulty: 3,
+  concepts: ["presigned-urls", "caching", "sharding", "search-indexing", "multi-region"],
+
+  requirements: {
+    functional: [
+      "Upload, download and organise files and folders",
+      "Resumable, chunked uploads with deduplication",
+      "Sync changes across a user's devices",
+      "Photo ingest with EXIF, albums and thumbnails",
+      "Share files or folders with roles and expiring links",
+      "Search by name, type, EXIF and extracted text",
+    ],
+    nonFunctional: [
+      "Eleven-nines durability for file bytes",
+      "Low-latency downloads worldwide, high-throughput uploads",
+      "Petabyte scale with horizontal sharding",
+      "Eventual consistency for sync is acceptable; metadata is never lost",
+      "Signed URLs are short-lived and scoped to one object",
+    ],
+  },
+
+  apis: [
+    { method: "POST", path: "/v1/files", purpose: "{ name, parentId, size, hash? } → { fileId, uploadUrls[] }" },
+    { method: "PUT", path: "<signed chunk URL>", purpose: "Upload one chunk straight to object storage" },
+    { method: "POST", path: "/v1/files/{id}/complete", purpose: "Verify chunks, dedupe and finalise metadata" },
+    { method: "GET", path: "/v1/files/{id}/download", purpose: "302 to a short-lived signed download URL" },
+    { method: "GET", path: "/v1/changes?cursor=", purpose: "Ordered per-user change feed for sync" },
+    { method: "GET", path: "/v1/search?q=", purpose: "Name, type, EXIF, OCR and ML labels" },
+    { method: "PUT", path: "/v1/files/{id}/permissions", purpose: "Grant viewer, commenter or editor" },
+  ],
+
+  estimates: [
+    { label: "Uploads per day", value: "≈ 25 M", derivation: "500 M users, 5% upload daily, 1 file each" },
+    { label: "New bytes per day", value: "≈ 50 TB", derivation: "25 M files × ~2 MB average" },
+    { label: "Storage over 3 years", value: "≈ 55 PB", derivation: "50 TB/day × 365 × 3 (before erasure coding)" },
+    { label: "Downloads", value: "≈ 12 k/s avg", derivation: "1 B downloads/day ÷ 86,400 s; 10× at peak" },
+    { label: "Metadata rows", value: "≈ 27 B", derivation: "25 M/day × 365 × 3 years, excluding versions" },
+    { label: "Thumbnail jobs", value: "≈ 75 M/day", derivation: "25 M photos × 3 sizes" },
+  ],
+
+  dataModel: [
+    {
+      entity: "File / folder",
+      store: "Wide-column DB",
+      key: "fileId",
+      fields: ["ownerId", "parentId", "name", "mime", "size", "blobKey", "hash", "version", "deletedAt"],
+      why: "Billions of rows, listed by owner and parent, sharded by owner",
+    },
+    {
+      entity: "Blob",
+      store: "Object storage",
+      key: "contentHash",
+      fields: ["bytes", "contentType", "refCount"],
+      why: "Content-addressed: the same bytes are stored once and shared across users",
+    },
+    {
+      entity: "Upload session",
+      store: "Object storage + metadata",
+      key: "uploadId",
+      fields: ["fileId", "chunkSize", "receivedChunks", "expiresAt"],
+      why: "Resumable multipart uploads without holding bytes in the API tier",
+    },
+    {
+      entity: "Permission",
+      store: "Relational DB",
+      key: "fileId + actorId",
+      fields: ["role", "grantedBy", "expiresAt"],
+      why: "Checked when minting a signed URL; small and transactional",
+    },
+    {
+      entity: "Change",
+      store: "Wide-column DB",
+      key: "userId + seq",
+      fields: ["fileId", "op", "actorId", "time"],
+      why: "One ordered feed per user drives every device's sync cursor",
+    },
+    {
+      entity: "Photo metadata",
+      store: "Wide-column DB",
+      key: "photoId",
+      fields: ["takenAt", "camera", "geo", "albumIds", "labels"],
+      why: "EXIF and ML labels queried by album and time",
+    },
+    {
+      entity: "Thumbnail",
+      store: "Object storage",
+      key: "fileId + size",
+      fields: ["blobKey", "width", "height"],
+      why: "Generated once and served from the CDN forever",
+    },
+  ],
+
+  nodes: [
+    { id: "client", kind: "mobile-client", label: "Client apps", role: "Web, desktop and mobile sync clients" },
+    { id: "cdn", kind: "cdn", label: "Download CDN", role: "Serves file bytes and thumbnails near users" },
+    { id: "api", kind: "api-gateway", label: "File API", role: "Metadata, listing, sharing and signed URLs" },
+    { id: "auth", kind: "identity", label: "Auth & permissions", role: "Who can see or edit each file" },
+    { id: "meta", kind: "service", label: "Metadata service", role: "Files, folders, versions and permissions" },
+    { id: "metadb", kind: "wide-column-db", label: "Metadata store", role: "Billions of file and folder rows" },
+    { id: "upload", kind: "service", label: "Upload service", role: "Creates resumable sessions and verifies chunks" },
+    { id: "blob", kind: "object-storage", label: "Blob store", role: "Durable content-addressed file bytes" },
+    { id: "dedupe", kind: "cache", label: "Dedupe index", role: "content hash → blob key" },
+    { id: "change-feed", kind: "event-stream", label: "Change feed", role: "Per-user ordered file events" },
+    { id: "sync", kind: "stream-processor", label: "Sync workers", role: "Fan changes to connected devices" },
+    { id: "push", kind: "notifications", label: "Push notifications", role: "Wakes offline devices" },
+    { id: "thumbs", kind: "stream-processor", label: "Media workers", role: "Thumbnails, EXIF and previews" },
+    { id: "previews", kind: "object-storage", label: "Preview store", role: "Thumbnails and transcoded previews" },
+    { id: "search", kind: "search", label: "Search index", role: "Name, type, EXIF and OCR text" },
+    { id: "ml", kind: "ml-platform", label: "Photo ML", role: "Faces, objects and scene labels" },
+    { id: "analytics", kind: "data-warehouse", label: "Usage analytics", role: "Storage, uploads and share activity" },
+    { id: "observability", kind: "observability", label: "Metrics & tracing", role: "Upload errors, sync lag and cache hit rate" },
+  ],
+
+  edges: [
+    { id: "client-api", from: "client", to: "api", label: "Metadata / signed URLs" },
+    { id: "client-blob", from: "client", to: "blob", label: "PUT chunks (signed)" },
+    { id: "client-cdn", from: "client", to: "cdn", label: "GET file / thumbnail" },
+    { id: "cdn-blob", from: "cdn", to: "blob", label: "Origin fetch" },
+    { id: "api-auth", from: "api", to: "auth", protocol: "grpc" },
+    { id: "api-meta", from: "api", to: "meta", protocol: "grpc" },
+    { id: "meta-metadb", from: "meta", to: "metadb" },
+    { id: "api-upload", from: "api", to: "upload", label: "Create session", protocol: "grpc" },
+    { id: "upload-dedupe", from: "upload", to: "dedupe", label: "Known hash?" },
+    { id: "upload-blob", from: "upload", to: "blob", label: "Verify chunks" },
+    { id: "upload-meta", from: "upload", to: "meta", label: "Finalise" },
+    { id: "upload-changefeed", from: "upload", to: "change-feed", protocol: "stream" },
+    { id: "meta-changefeed", from: "meta", to: "change-feed", protocol: "stream" },
+    { id: "changefeed-sync", from: "change-feed", to: "sync", protocol: "stream" },
+    { id: "sync-client", from: "sync", to: "client", label: "Delta", protocol: "ws" },
+    { id: "sync-push", from: "sync", to: "push", protocol: "async" },
+    { id: "blob-thumbs", from: "blob", to: "thumbs", label: "Object created", protocol: "stream" },
+    { id: "thumbs-previews", from: "thumbs", to: "previews", label: "Generate sizes" },
+    { id: "thumbs-search", from: "thumbs", to: "search", label: "Index EXIF / OCR" },
+    { id: "previews-ml", from: "previews", to: "ml", label: "Image bytes" },
+    { id: "ml-search", from: "ml", to: "search", label: "Labels & faces" },
+    { id: "search-api", from: "search", to: "api", label: "Results", protocol: "grpc" },
+    { id: "changefeed-analytics", from: "change-feed", to: "analytics", protocol: "stream" },
+    { id: "api-observability", from: "api", to: "observability", label: "Metrics" },
+  ],
+
+  flows: [
+    {
+      id: "upload",
+      name: "Upload a file",
+      steps: [
+        { edge: "client-api", text: "The client asks for an upload session and a list of signed chunk URLs." },
+        { edge: "api-upload", text: "The upload service allocates the session and chunk size." },
+        { edge: "client-blob", text: "The client PUTs chunks directly to object storage, in parallel, resuming after failures." },
+        { edge: "upload-blob", text: "On completion the service verifies every chunk and its checksum." },
+        { edge: "upload-meta", text: "Metadata is written: name, size, blob key and version." },
+        { edge: "upload-changefeed", text: "A change event is appended to each owner's feed." },
+        { edge: "changefeed-sync", text: "Sync workers read the feed." },
+        { edge: "sync-client", text: "Connected devices receive the delta and update their local folder view." },
+      ],
+    },
+    {
+      id: "download",
+      name: "Download or preview",
+      steps: [
+        { edge: "client-api", text: "The client requests a download." },
+        { edge: "api-meta", text: "The API asks the metadata service to authorise it." },
+        { edge: "meta-metadb", text: "The row is read and a short-lived signed URL is minted for that object." },
+        { edge: "client-cdn", text: "The client fetches the URL; popular objects are served by the CDN." },
+        { edge: "cdn-blob", text: "On a cache miss the CDN pulls from object storage and caches it." },
+      ],
+    },
+    {
+      id: "photo",
+      name: "Process a photo",
+      steps: [
+        { edge: "blob-thumbs", text: "A new image object triggers the media pipeline." },
+        { edge: "thumbs-previews", text: "Workers decode EXIF, generate three thumbnail sizes and a preview." },
+        { edge: "previews-ml", text: "The preview is handed to the photo ML models." },
+        { edge: "ml-search", text: "Faces, objects and scene labels are indexed for search." },
+      ],
+    },
+  ],
+
+  bottlenecks: [
+    {
+      problem: "Upload bandwidth through the API tier",
+      fix: "Signed direct-to-object-storage URLs, parallel chunks and resume; the API only handles metadata.",
+      nodes: ["client", "blob", "upload"],
+    },
+    {
+      problem: "Hot metadata shards for a few heavy users",
+      fix: "Shard by owner and file id, cache folder listings, and read from replicas.",
+      nodes: ["metadb", "meta"],
+    },
+    {
+      problem: "Duplicate bytes from shared files",
+      fix: "Content-addressed storage with hash + size verification before dedupe.",
+      nodes: ["dedupe", "blob"],
+    },
+    {
+      problem: "Sync fan-out to every device",
+      fix: "Per-user change log with a cursor; devices pull the delta and only connected ones get pushed.",
+      nodes: ["change-feed", "sync"],
+    },
+    {
+      problem: "Thumbnail backlog after a bulk import",
+      fix: "Queue the work, autoscale workers and store each size once in the preview store.",
+      nodes: ["thumbs", "previews"],
+    },
+    {
+      problem: "Permission checks on every download",
+      fix: "Mint a short-lived signed URL that embeds the scope, so the CDN needs no auth call.",
+      nodes: ["auth", "cdn"],
+    },
+  ],
+
+  scaling: [
+    "Erasure-code blobs across regions and put the CDN in front of reads.",
+    "Shard metadata by owner and add read replicas for listing-heavy traffic.",
+    "Partition the change feed by user and keep a cursor per device.",
+    "Generate previews asynchronously; never block an upload on the media pipeline.",
+    "Lifecycle cold blobs to cheaper tiers while metadata stays hot.",
+  ],
+
+  extensions: [
+    "Photo albums and shared family libraries.",
+    "Semantic photo search over embeddings.",
+    "Version history and restore for documents.",
+    "Offline folders on desktop and mobile.",
+    "End-to-end encrypted vaults.",
+  ],
+};

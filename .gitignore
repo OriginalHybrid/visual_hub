@@ -1,0 +1,19 @@
+# Dependencies
+node_modules/
+
+# Build output
+webapp/dist/
+
+# Caches
+*.tsbuildinfo
+.vite/
+
+# Local runner state
+.visualhub-run.pid
+
+# Local reference material (screenshots of the inspiration site)
+.analysis/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db

@@ -377,6 +377,25 @@ Upload `webapp/dist/` to any static host (or serve it with `npm run preview`). R
 rewrites are needed. If you host under a subpath, set `base` in `webapp/vite.config.ts`; every route still works
 because only the fragment changes. There is no backend to deploy.
 
+### Vercel
+
+The repo ships [`vercel.json`](vercel.json), which builds the app inside `webapp/` and publishes `webapp/dist`:
+
+1. Push the repo to GitHub.
+2. In Vercel choose **Add New → Project** and import the repository.
+3. Keep **Root Directory** at the repo root (the config already `cd`s into `webapp`), then **Deploy**.
+4. Every push to `main` redeploys; pull requests get preview URLs.
+
+Or with the CLI from `webapp/` (Vercel detects Vite there):
+
+```bash
+cd webapp
+npx vercel          # preview deployment
+npx vercel --prod   # production deployment
+```
+
+No environment variables, database or rewrites are required. Use Node 20+ (the Vercel default is fine).
+
 ---
 
 ## Troubleshooting

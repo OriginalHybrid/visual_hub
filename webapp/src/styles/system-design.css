@@ -1119,7 +1119,7 @@
 
 .sd-stage {
   position: relative;
-  height: clamp(380px, 54vh, 620px);
+  height: auto;
   min-height: 340px;
   overflow: hidden;
   border: 1px solid var(--line);
@@ -1128,7 +1128,7 @@
 }
 
 .sd-workspace-main .sd-stage {
-  height: clamp(380px, 52vh, 560px);
+  height: auto;
 }
 
 .sd-stage:has(.sd-tierlist) {
@@ -1166,7 +1166,8 @@
 .sd-diagram {
   position: relative;
   width: 100%;
-  height: 100%;
+  height: auto;
+  aspect-ratio: var(--sd-aspect, 4 / 3);
   min-height: 0;
 }
 
@@ -1270,6 +1271,7 @@
   align-items: center;
   justify-content: center;
   gap: 8px;
+  min-height: 320px;
   height: 100%;
   font-size: 12px;
   color: var(--ink-3);
@@ -3097,7 +3099,8 @@
 }
 
 .sd-concept-canvas {
-  height: 340px;
+  height: auto;
+  min-height: 160px;
   overflow: hidden;
   border: 1px solid var(--line);
   border-radius: 10px;
@@ -4158,7 +4161,7 @@
   }
 
   .workspace.sd-workspace.is-focus .sd-stage {
-    height: clamp(420px, 68vh, 720px);
+    height: auto;
   }
 }
 
@@ -4198,7 +4201,7 @@
 
   .sd-stage,
   .sd-workspace-main .sd-stage {
-    height: min(62vh, 460px);
+    height: auto;
   }
 
   .sd-stage:has(.sd-tierlist),
@@ -4208,14 +4211,14 @@
   }
 
   .sd-concept-canvas {
-    height: 300px;
+    min-height: 140px;
   }
 }
 
 @media (max-width: 760px) {
   .sd-stage,
   .sd-workspace-main .sd-stage {
-    height: min(58vh, 420px);
+    height: auto;
   }
 
   .sd-stage:has(.sd-tierlist),

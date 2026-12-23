@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
   Background,
   BackgroundVariant,
@@ -8,6 +8,7 @@ import {
   useEdgesState,
   useNodesState,
   useReactFlow,
+  useStore,
   type Edge,
   type Node,
 } from "@xyflow/react";
@@ -15,6 +16,7 @@ import "@xyflow/react/dist/style.css";
 import { Eye, EyeOff, List, Maximize2, Minimize2, Scan, ZoomIn, ZoomOut } from "lucide-react";
 import { loadConceptLayout, loadSystemLayout } from "../../content/system-design/layouts";
 import type { Provider } from "../../lib/sd-constants";
+import { NODE_HEIGHT, NODE_WIDTH } from "../../lib/sd-constants";
 import type { SystemDesign } from "../../lib/sd-types";
 import { edgeStyles, protocolsOf, type ProtocolKey } from "../../lib/sd-protocols";
 import { systemToFlow } from "../../lib/sd-transform";
@@ -74,8 +76,36 @@ export function SdDiagram({
 
   const protocols = useMemo(() => protocolsOf(system.edges), [system]);
 
+  // Match the viewport's aspect ratio to the laid-out diagram, so fitView
+  // fills the window instead of leaving margins (and focus mode really helps).
+  const aspect = useMemo(() => {
+    if (!layout) return undefined;
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const [x, y] of Object.values(layout.positions)) {
+      minX = Math.min(minX, x);
+      minY = Math.min(minY, y);
+      maxX = Math.max(maxX, x + NODE_WIDTH);
+      maxY = Math.max(maxY, y + NODE_HEIGHT);
+    }
+    for (const box of layout.tierBoxes) {
+      minX = Math.min(minX, box.x);
+      minY = Math.min(minY, box.y);
+      maxX = Math.max(maxX, box.x + box.width);
+      maxY = Math.max(maxY, box.y + box.height);
+    }
+    const width = Math.max(maxX - minX, 1);
+    const height = Math.max(maxY - minY, 1);
+    return `${Math.round(width)} / ${Math.round(height)}`;
+  }, [layout]);
+
   return (
-    <div className={`sd-diagram ${staticView ? "is-static" : ""}`}>
+    <div
+      className={`sd-diagram ${staticView ? "is-static" : ""}`}
+      style={aspect ? ({ "--sd-aspect": aspect } as CSSProperties) : undefined}
+    >
       {graph ? (
         <ReactFlowProvider>
           <FlowCanvas
@@ -130,7 +160,12 @@ function FlowCanvas({
   const [edges, setEdges, onEdgesChange] = useEdgesState(nextEdges);
   const [legendOpen, setLegendOpen] = useState(true);
   const reactFlow = useReactFlow();
+  // React Flow stores its viewport size in its own store; it updates through a
+  // ResizeObserver a frame or two after the CSS layout changes.
+  const flowWidth = useStore((state) => state.width);
+  const flowHeight = useStore((state) => state.height);
   const firstRefit = useRef(true);
+  const pendingRefit = useRef(false);
 
   // Keep React Flow's internal state in sync with freshly resolved nodes/edges.
   useEffect(() => {
@@ -138,17 +173,24 @@ function FlowCanvas({
     setEdges(nextEdges);
   }, [nextNodes, nextEdges, setNodes, setEdges]);
 
-  // Re-frame after the layout width changes (focus mode).
+  // Ask for a re-frame (focus mode)…
   useEffect(() => {
     if (firstRefit.current) {
       firstRefit.current = false;
       return;
     }
+    pendingRefit.current = true;
+  }, [refitToken]);
+
+  // …and run it once the measured viewport size has settled.
+  useEffect(() => {
+    if (!pendingRefit.current || !flowWidth || !flowHeight) return;
     const timer = window.setTimeout(() => {
+      pendingRefit.current = false;
       void reactFlow.fitView({ padding: 0.12, duration: 280 });
-    }, 280);
+    }, 120);
     return () => window.clearTimeout(timer);
-  }, [refitToken, reactFlow]);
+  }, [flowWidth, flowHeight, reactFlow]);
 
   return (
     <ReactFlow
